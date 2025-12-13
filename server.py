@@ -11,6 +11,8 @@ import io
 import json
 from queue import Queue
 from typing import Optional
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
 
 from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -73,15 +75,19 @@ progress_data = {
 downloader_settings = DownloaderOptions(
     output=str(DOWNLOAD_DIR / "{title}.{output-ext}"),
     format="mp3",
-    threads=8,  # Mais threads
-    log_level="INFO",
+    threads=16,  # Máximo de threads para download
+    log_level="WARNING",  # Menos logs = mais rápido
     simple_tui=True,
-    bitrate="192k",  # Bitrate menor = download mais rápido
+    bitrate="128k",  # Bitrate menor = download MUITO mais rápido
     restrict=False,
     print_errors=False,
     sponsor_block=False,  # Desabilitar sponsor block
     preload=True,  # Pré-carregar dados
+    headless=True,  # Sem interface
 )
+
+# Número de downloads paralelos para playlists
+MAX_PARALLEL_DOWNLOADS = 10
 
 
 @app.get("/")
@@ -202,15 +208,12 @@ def download_song(url: str):
 
 
 def download_playlist(url: str):
-    """Download de uma playlist completa como ZIP"""
+    """Download de uma playlist completa como ZIP - VERSÃO PARALELA OTIMIZADA"""
     global progress_data
     
     logger.info(f"Baixando playlist: {url}")
     
     progress_data = {"status": "downloading", "message": "Buscando playlist...", "current": 0, "total": 0}
-    
-    # Criar downloader
-    downloader = Downloader(downloader_settings)
     
     # Buscar playlist
     playlist = Playlist.from_url(url)
@@ -219,23 +222,47 @@ def download_playlist(url: str):
     
     progress_data = {"status": "downloading", "message": f"Playlist: {playlist.name}", "current": 0, "total": total_songs}
     
-    # Baixar todas as músicas
-    downloaded_files = []
-    for index, song in enumerate(playlist.songs, 1):
+    # Contador thread-safe para progresso
+    download_counter = {"count": 0}
+    counter_lock = threading.Lock()
+    
+    def download_single_song(song_data):
+        """Função para download de uma música individual (para uso em threads)"""
+        index, song = song_data
         try:
-            progress_data = {
-                "status": "downloading",
-                "message": f"Baixando: {song.name} - {song.artist}",
-                "current": index,
-                "total": total_songs
-            }
-            logger.info(f"Baixando {index}/{total_songs}: {song.name} - {song.artist}")
+            # Criar downloader por thread para evitar conflitos
+            downloader = Downloader(downloader_settings)
+            
+            with counter_lock:
+                download_counter["count"] += 1
+                current = download_counter["count"]
+            
+            progress_data["current"] = current
+            progress_data["message"] = f"Baixando: {song.name} ({current}/{total_songs})"
+            
+            logger.info(f"Baixando {current}/{total_songs}: {song.name} - {song.artist}")
             _, file_path = downloader.search_and_download(song)
+            
             if file_path and file_path.exists():
-                downloaded_files.append(file_path)
+                return file_path
+            return None
         except Exception as e:
             logger.error(f"Erro ao baixar {song.name}: {e}")
-            continue
+            return None
+    
+    # Download paralelo usando ThreadPoolExecutor
+    downloaded_files = []
+    songs_with_index = list(enumerate(playlist.songs, 1))
+    
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL_DOWNLOADS) as executor:
+        # Submeter todos os downloads
+        future_to_song = {executor.submit(download_single_song, song_data): song_data for song_data in songs_with_index}
+        
+        # Coletar resultados conforme completam
+        for future in as_completed(future_to_song):
+            result = future.result()
+            if result:
+                downloaded_files.append(result)
     
     if not downloaded_files:
         progress_data = {"status": "error", "message": "Nenhuma música foi baixada", "current": 0, "total": total_songs}
@@ -256,7 +283,6 @@ def download_playlist(url: str):
     progress_data = {"status": "completed", "message": "ZIP criado com sucesso!", "current": total_songs, "total": total_songs}
     
     # Deletar todos os arquivos MP3 após criar o ZIP
-    import threading
     def delete_files():
         try:
             import time
